@@ -1583,7 +1583,7 @@
             if (!c) return;
             const gameInfo = window.FireGameInfo || await new Promise((resolve) => {
                 const s = document.createElement('script');
-                s.src = 'https://donate.firer.at/game-info.js';
+                s.src = 'https://firer.at/donate/game-info.js';
                 s.onload = () => resolve(window.FireGameInfo || null);
                 s.onerror = () => { console.log('No info button: game-info.js did not load'); resolve(null); };
                 setTimeout(() => resolve(window.FireGameInfo || null), 5000);
