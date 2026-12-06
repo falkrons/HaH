@@ -8,7 +8,11 @@
     const MAX_SUPPORTED_RESPONSES = 3;
     // Removed: let STATE_KEY = "hah_game";
     const IDLE_TIMEOUT_SECONDS = 90;
-    const DISCONNECT_TIMEOUT_SECONDS = 45;
+    // Once every answer is in, the Czar gets extra time to read them: this much per answer, up to the cap.
+    // The timer is set once and never restarted, so a Czar can't hold the game up for ever.
+    const JUDGE_SECONDS_PER_ANSWER = 15;
+    const JUDGE_TIMEOUT_MAX_SECONDS = 180;
+    const DISCONNECT_TIMEOUT_SECONDS = 60;
     const SUBMIT_GIVE_UP_MS = 12000; // after this, an unconfirmed card submission hands the cards back
 
     // --- Hearing distance ---
@@ -121,6 +125,21 @@
     function ageOf(ts) {
         if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
         return Date.now() - firstSeen.get(ts);
+    }
+
+    // --- Inactivity timers ---
+    // inactivityKickTime marks when a player's timer started (see ageOf); inactivityTimeout is how
+    // many seconds they have. Timers saved by older versions have no inactivityTimeout: 90 s.
+    function timeoutOf(p) {
+        return (p && p.inactivityTimeout) || IDLE_TIMEOUT_SECONDS;
+    }
+    function startKickTimer(p, seconds = IDLE_TIMEOUT_SECONDS) {
+        p.inactivityKickTime = Date.now() + seconds * 1000;
+        p.inactivityTimeout = seconds;
+    }
+    function clearKickTimer(p) {
+        p.inactivityKickTime = 0;
+        delete p.inactivityTimeout;
     }
 
     // --- Host ---
@@ -567,8 +586,9 @@
 
                 if (JSON.stringify(this.gameState) !== JSON.stringify(newState)) {
                     const prevWinner = this.gameState?.winner;
+                    const prevRound = this.gameState?.round;
                     this.gameState = newState;
-                    if (prevWinner && !this.gameState.winner) {
+                    if ((prevWinner && !this.gameState.winner) || (prevRound !== undefined && prevRound !== this.gameState.round)) {
                         this.selectedCardIds = [];
                     }
                     // Populate playersInitiallyLoaded only once upon first valid state sync
@@ -876,7 +896,7 @@
 
                 // Inactivity Kick (Only if game started)
                 if (this.gameState.isStarted && p.inactivityKickTime > 0) {
-                    if (ageOf(p.inactivityKickTime) > IDLE_TIMEOUT_SECONDS * 1000) {
+                    if (ageOf(p.inactivityKickTime) > timeoutOf(p) * 1000) {
                         this.log(`Kicking ${p.name} for inactivity.`);
                         this.applyGameLogic(this.gameState, "leave-game", uid, p.name, { playSound: true });
                         changed = true;
@@ -898,7 +918,8 @@
             }
         }
 
-        initializeNewRound(state) {
+        // keepCzar: the Czar is already chosen (the old one left mid-round), so don't rotate.
+        initializeNewRound(state, keepCzar = false) {
             const players = Object.keys(state.players);
             if (players.length < 3) {
                 state.isStarted = false;
@@ -906,7 +927,9 @@
             }
 
             // Czar Rotation
-            if (!state.czar || !state.players[state.czar]) {
+            if (keepCzar && state.players[state.czar]) {
+                // keep it
+            } else if (!state.czar || !state.players[state.czar]) {
                 state.czar = players[0];
             } else {
                 const currentIdx = players.indexOf(state.czar);
@@ -924,8 +947,8 @@
             players.forEach(uid => {
                 const p = state.players[uid];
                 p.selected = [];
-                p.inactivityKickTime = 0;
-                
+                clearKickTimer(p);
+
                 // Refill Hand
                 if (p.wantsNewHand) {
                     p.cards = [];
@@ -947,11 +970,40 @@
 
             // Set Czar inactivity timer to reveal black card
             if (state.players[state.czar]) {
-                state.players[state.czar].inactivityKickTime = Date.now() + (IDLE_TIMEOUT_SECONDS * 1000);
+                startKickTimer(state.players[state.czar]);
             }
 
             this.log(`New round started. Czar: ${state.czar}, Card: ${state.currentBlackCard?.text?.substring(0, 30)}...`);
             return state;
+        }
+
+        // Once the black card is shown and every responder has played, starts the Czar's judging
+        // timer: more time the more answers there are, capped. It is started only once per round.
+        startJudgingIfAllIn(state) {
+            const czar = state.players[state.czar];
+            if (!czar || !state.isStarted || !state.showBlack || state.winner || czar.inactivityKickTime > 0) return;
+            const responders = Object.values(state.players).filter(p => p._id !== state.czar &&
+                ((p.cards && p.cards.length > 0) || (p.selected && p.selected.length > 0)));
+            if (responders.length === 0 || !responders.every(p => p.selected && p.selected.length > 0)) return;
+            const seconds = Math.min(JUDGE_TIMEOUT_MAX_SECONDS, IDLE_TIMEOUT_SECONDS + JUDGE_SECONDS_PER_ANSWER * responders.length);
+            startKickTimer(czar, seconds);
+        }
+
+        // Puts the cards each player played this round back in their hand.
+        returnPlayedCards(state) {
+            for (const p of Object.values(state.players)) {
+                if (p.selected && p.selected.length) {
+                    p.cards = [...(p.cards || []), ...p.selected.filter(Boolean)];
+                    p.selected = [];
+                }
+            }
+        }
+
+        // The player in the next seat round the table after the given seat.
+        nextBySeat(state, seat) {
+            const seated = Object.values(state.players).sort((a, b) => a.position - b.position);
+            const next = seated.find(p => p.position > seat) || seated[0];
+            return next ? next._id : null;
         }
 
         // Draws the next card from the seeded order of the selected packs. When the order runs out
@@ -1086,11 +1138,24 @@
                         const wasCzar = state.czar === userId;
                         delete players[userId];
 
-                        if (Object.keys(players).length < 3 || wasCzar) {
+                        const midRound = state.isStarted && !state.winner;
+                        if (Object.keys(players).length < 3) {
+                            // Not enough players left: stop, giving back any cards already played.
+                            if (midRound) this.returnPlayedCards(state);
                             state.isStarted = false;
                             state.winner = null;
                             state.czar = null;
+                        } else if (wasCzar && midRound) {
+                            // The Czar left mid-round (e.g. kicked for not revealing the card): the next
+                            // seat becomes Czar and a new round starts, with played cards given back.
+                            this.returnPlayedCards(state);
+                            state.czar = this.nextBySeat(state, p.position);
+                            this.initializeNewRound(state, true);
+                        } else if (midRound) {
+                            // Everyone left may already have played.
+                            this.startJudgingIfAllIn(state);
                         }
+                        // After a winner the round ends as usual and the next round picks a Czar.
                         // Conditionally trigger sound
                         if (data.playSound !== false) { // playSound is passed in data from driveHostLogic
                             this.triggerSound(state, "leave");
@@ -1108,26 +1173,17 @@
                 case "show-black":
                     if (state.czar === userId) {
                         state.showBlack = true;
-                        // Clear Czar timer
-                        if (player) player.inactivityKickTime = 0;
-                        // Set timers for responders
-                        const now = Date.now();
+                        // Set timers for responders who still have to play; the Czar's reveal timer stops
                         Object.values(players).forEach(p => {
-                            // Only set inactivity timer for players who actually have cards and have not yet selected cards
                             if (p._id !== state.czar && p.cards && p.cards.length > 0 && (!p.selected || p.selected.length === 0)) {
-                                p.inactivityKickTime = now + (IDLE_TIMEOUT_SECONDS * 1000);
+                                startKickTimer(p);
                             } else {
-                                p.inactivityKickTime = 0;
+                                clearKickTimer(p);
                             }
                         });
 
-                        // If all active responders have already selected cards, set Czar timer to choose winner
-                        const activeResponders = Object.values(players).filter(p => p._id !== state.czar && ((p.cards && p.cards.length > 0) || (p.selected && p.selected.length > 0)));
-                        if (activeResponders.length > 0 && activeResponders.every(p => p.selected.length > 0)) {
-                            if (state.players[state.czar]) {
-                                state.players[state.czar].inactivityKickTime = now + (IDLE_TIMEOUT_SECONDS * 1000);
-                            }
-                        }
+                        // If everyone has already played, the Czar's judging time starts now
+                        this.startJudgingIfAllIn(state);
 
                         this.triggerSound(state, "card");
                     }
@@ -1153,19 +1209,14 @@
                         }
                         {
                             player.selected = data;
-                            player.inactivityKickTime = 0;
-                            
+                            clearKickTimer(player);
+
                             // Remove from hand
                             const submittedIds = data.map(c => c._id);
                             player.cards = player.cards.filter(c => !submittedIds.includes(c._id));
 
-                            // If all submitted, set Czar timer
-                            const activeResponders = Object.values(players).filter(p => p._id !== state.czar && ((p.cards && p.cards.length > 0) || (p.selected && p.selected.length > 0)));
-                            if (activeResponders.length > 0 && activeResponders.every(p => p.selected.length > 0)) {
-                                if (state.players[state.czar]) {
-                                    state.players[state.czar].inactivityKickTime = Date.now() + (IDLE_TIMEOUT_SECONDS * 1000);
-                                }
-                            }
+                            // If that was the last answer (and the card is shown), the Czar's judging time starts
+                            this.startJudgingIfAllIn(state);
                             this.triggerSound(state, "card");
                         }
                     }
@@ -1187,7 +1238,7 @@
                             state.winnerTime = Date.now();
                              
                             // Czar acted, clear timer
-                            if (player) player.inactivityKickTime = 0;
+                            if (player) clearKickTimer(player);
                         }
                         this.triggerSound(state, "win");
                     }
@@ -2349,7 +2400,7 @@
                 let icon = "⏱️";
 
                 if (kickTime > 0) {
-                    secondsLeft = Math.max(0, Math.floor((IDLE_TIMEOUT_SECONDS * 1000 - ageOf(kickTime)) / 1000));
+                    secondsLeft = Math.max(0, Math.floor((timeoutOf(playerAtPos) * 1000 - ageOf(kickTime)) / 1000));
                 }
 
                 if (discTime > 0 && !playerAtPos.connected) { // Only show disconnect timer if actually disconnected
