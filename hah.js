@@ -14,6 +14,17 @@
     const JUDGE_TIMEOUT_MAX_SECONDS = 180;
     const DISCONNECT_TIMEOUT_SECONDS = 60;
     const SUBMIT_GIVE_UP_MS = 12000; // after this, an unconfirmed card submission hands the cards back
+    // A submission is first written to the player's own key and the host moves it into the game
+    // state; if no host has done that after this long (e.g. a host on an older version), the player
+    // writes it into the game state themselves, as before.
+    const SUBMIT_KEY_WAIT_MS = 5000;
+    // --- AI players ---
+    // The host can add AI players (ids starting "ai-"). The host plays for them: an AI responder
+    // submits random cards a few seconds after the black card is shown, and an AI Czar shows the
+    // card and then picks a random answer. When the table is full and a person joins, they take an
+    // AI's seat (its hand, its place, and its Czar turn if it has one).
+    const AI_PREFIX = 'ai-';
+    const isAIId = uid => typeof uid === 'string' && uid.startsWith(AI_PREFIX);
 
     // --- Hearing distance ---
     // Sounds fade with the local player's distance from the game: full volume within `near` metres,
@@ -735,6 +746,75 @@
             return hostFor(this) === scene.localUser.uid;
         }
 
+        // The space key where `uid` puts their card submission (one key per player, so two players
+        // submitting at the same moment can't overwrite each other).
+        submitKey(uid) {
+            return `${this.stateKey}_sub_${uid}`;
+        }
+
+        // Host: moves submissions from the players' own keys into the game state. True if any moved.
+        mergeSubmissions(state) {
+            if (!state.isStarted || state.winner || !scene?.spaceState) return false;
+            const round = this.roundKey(state);
+            let changed = false;
+            for (const p of Object.values(state.players)) {
+                if (isAIId(p._id) || p._id === state.czar || (p.selected && p.selected.length)) continue;
+                const raw = scene.spaceState.public[this.submitKey(p._id)];
+                if (!raw) continue;
+                let sub;
+                try { sub = JSON.parse(raw); } catch (e) { continue; }
+                if (!sub || sub.roundKey !== round || !Array.isArray(sub.cards)) continue;
+                const cards = sub.cards.map(id => (p.cards || []).find(c => c && c._id === id)).filter(Boolean);
+                if (cards.length !== sub.cards.length) continue;
+                if (this.applyGameLogic(state, "choose-cards", p._id, p.name, cards)) {
+                    this.log(`Moved ${p.name}'s submission into the game.`);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        // Host: plays for the AI players. True if the state changed.
+        driveAI(state) {
+            if (!this._aiDue) this._aiDue = {};
+            if (!state.isStarted || state.winner || !state.currentBlackCard) return false;
+            const round = this.roundKey(state);
+            const now = Date.now();
+            // Each AI step happens a random few seconds after it first becomes possible.
+            const due = (step, min, max) => {
+                const k = `${round}|${step}`;
+                if (!this._aiDue[k]) this._aiDue[k] = now + min + Math.random() * (max - min);
+                return now >= this._aiDue[k];
+            };
+            let changed = false;
+            const czar = state.players[state.czar];
+            if (czar && isAIId(czar._id) && !state.showBlack && due(`${czar._id}:show`, 2500, 4500)) {
+                if (this.applyGameLogic(state, "show-black", czar._id, czar.name, {})) changed = true;
+            }
+            if (state.showBlack) {
+                const numReq = state.currentBlackCard.numResponses || 1;
+                for (const p of Object.values(state.players)) {
+                    if (!isAIId(p._id) || p._id === state.czar || (p.selected && p.selected.length)) continue;
+                    if (!p.cards || p.cards.length < numReq || !due(`${p._id}:play`, 3000, 9000)) continue;
+                    const hand = [...p.cards];
+                    const pick = [];
+                    while (pick.length < numReq) pick.push(hand.splice(Math.floor(Math.random() * hand.length), 1)[0]);
+                    if (this.applyGameLogic(state, "choose-cards", p._id, p.name, pick)) changed = true;
+                }
+            }
+            if (czar && isAIId(czar._id) && state.showBlack && !state.winner) {
+                const responders = Object.values(state.players).filter(p => p._id !== state.czar &&
+                    ((p.cards && p.cards.length > 0) || (p.selected && p.selected.length > 0)));
+                const answered = responders.filter(p => p.selected && p.selected.length);
+                if (answered.length && answered.length === responders.length && due(`${czar._id}:judge`, 6000, 10000)) {
+                    const winner = answered[Math.floor(Math.random() * answered.length)];
+                    if (this.applyGameLogic(state, "choose-winner", czar._id, czar.name, winner._id)) changed = true;
+                }
+            }
+            for (const k of Object.keys(this._aiDue)) if (!k.startsWith(round + '|')) delete this._aiDue[k];
+            return changed;
+        }
+
         // Identifies the current round, so a submission is never re-sent into a later round.
         roundKey(state) {
             return `${state?.round || 0}:${state?.currentBlackCard?._id || ''}`;
@@ -777,6 +857,7 @@
             if (this._isSubmitting || this._retryingSubmission) return;
             const pending = this.getPendingSubmission();
             if (!pending || Date.now() - pending.lastTry < 2500) return;
+            if (pending.viaKey && Date.now() - pending.startedAt < SUBMIT_KEY_WAIT_MS) return; // the host should move it in
             pending.lastTry = Date.now();
             this._retryingSubmission = true;
             try {
@@ -873,6 +954,7 @@
             playerIds.forEach(uid => {
                 const p = this.gameState.players[uid];
                 if (!p) return; // Player might have been removed by a previous action in this loop
+                if (isAIId(uid)) return; // AI players are never disconnected or idle
 
                 const isConnected = !!scene.users[uid];
 
@@ -912,6 +994,10 @@
                     changed = true;
                 }
             }
+
+            // 4. Cards players put in their own keys, and the AI players' moves
+            if (this.mergeSubmissions(this.gameState)) changed = true;
+            if (this.driveAI(this.gameState)) changed = true;
 
             if (changed) {
                 this.updateState(patch);
@@ -1075,8 +1161,53 @@
                     }
                     break;
 
+                case "add-ai":
+                    if (this.isHost() && Object.keys(players).length < MAX_PLAYERS) {
+                        const taken = new Set(Object.values(players).map(p => p.name));
+                        let n = 1;
+                        while (taken.has(`AI ${n}`)) n++;
+                        const occupied = new Set(Object.values(players).map(p => p.position));
+                        const available = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].filter(p => !occupied.has(p));
+                        const aiId = AI_PREFIX + Math.random().toString(36).slice(2, 8);
+                        players[aiId] = {
+                            _id: aiId, name: `AI ${n}`, ai: true, trophies: 0, cards: [], selected: [],
+                            position: available[Math.floor(Math.random() * available.length)],
+                            connected: true, disconnectTime: 0, inactivityKickTime: 0,
+                            wantsNewHand: false, hasRequestedHandDumpThisRound: false
+                        };
+                        this.triggerSound(state, "join");
+                    }
+                    break;
+
+                case "remove-ai": {
+                    // The AI given in data, else the last one added
+                    const ais = Object.keys(players).filter(isAIId);
+                    const aiId = ais.includes(data) ? data : ais[ais.length - 1];
+                    if (this.isHost() && aiId) {
+                        state = this.applyGameLogic(state, "leave-game", aiId, players[aiId].name, {}) || state;
+                        if (state.leftPlayers) delete state.leftPlayers[aiId];
+                    }
+                    break;
+                }
+
                 case "join-game":
-                    if (!player && Object.keys(players).length < MAX_PLAYERS) {
+                    if (!player && Object.keys(players).length >= MAX_PLAYERS) {
+                        // Table full: take over an AI's seat, if there is one (not the Czar's, if possible).
+                        const ais = Object.keys(players).filter(isAIId);
+                        const aiId = ais.find(id => id !== state.czar) || ais[0];
+                        if (aiId) {
+                            const ai = players[aiId];
+                            delete players[aiId];
+                            players[userId] = {
+                                ...ai, _id: userId, name: userName, ai: undefined, trophies: 0,
+                                connected: true, disconnectTime: 0
+                            };
+                            delete players[userId].ai;
+                            if (state.czar === aiId) state.czar = userId;
+                            this.log(`${userName} took ${ai.name}'s seat.`);
+                            this.triggerSound(state, "join");
+                        }
+                    } else if (!player && Object.keys(players).length < MAX_PLAYERS) {
                         const occupied = new Set(Object.values(players).map(p => p.position));
                         let pos = -1;
 
@@ -1459,13 +1590,19 @@
                     // Remember the submission until the round ends, so it can be re-sent if
                     // another player's write overwrites it (see retryPendingSubmission).
                     const now = Date.now();
-                    this._pendingSubmission = { roundKey: this.roundKey(this.gameState), cards: cardsToSubmit, lastTry: now, startedAt: now };
+                    const roundKey = this.roundKey(this.gameState);
+                    this._pendingSubmission = { roundKey, cards: cardsToSubmit, lastTry: now, startedAt: now, viaKey: true };
                     this._submitFailed = false;
                     this._isSubmitting = true;
                     this.updateUI();
                     let success = false;
                     try {
-                        success = await this.sendAction("choose-cards", cardsToSubmit);
+                        // Our own key: nobody else writes it, so it can't be overwritten. The host
+                        // moves it into the game state (see mergeSubmissions).
+                        await scene.SetPublicSpaceProps({
+                            [this.submitKey(localUid)]: JSON.stringify({ roundKey, cards: cardsToSubmit.map(c => c._id), at: now })
+                        });
+                        success = true;
                     } catch (err) {
                         console.warn("[HAH Banter] Card submission threw:", err);
                     } finally {
@@ -1720,6 +1857,8 @@
             this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => this.sendAction("join-game"), '20px');
             this.ui.dealBtn = await createBtn(buttonsRow, "START ROUND", "#4CAF50", () => this.sendAction("start-game"), '20px');
             this.ui.deckOptionsBtn = await createBtn(buttonsRow, "DECK OPTIONS", "#FF9800", () => this.openDeckOptionsUI(), '20px');
+            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now() }), '20px'); // unique data: repeated clicks aren't taken for one already done
+            this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai", { at: Date.now() }), '20px');
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.confirm("Leave game?", () => this.sendAction("leave-game"), null, this._localHandSlice), '20px');
             this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#9C27B0", () => this.sendAction("claim-host"), '20px');
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
@@ -2276,6 +2415,9 @@
             this.ui.claimHostBtn.SetStyles({ display: isHost ? 'none' : 'flex' });
 
             const numPlayers = Object.keys(players).length;
+            const numAI = Object.keys(players).filter(isAIId).length;
+            this.ui.addAIBtn.SetStyles({ display: isHost && numPlayers < MAX_PLAYERS ? 'flex' : 'none' });
+            this.ui.removeAIBtn.SetStyles({ display: isHost && numAI > 0 ? 'flex' : 'none' });
             const minPlayers = 3;
             
             if (!this.gameState.isStarted) {
