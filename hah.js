@@ -741,6 +741,21 @@
             return false;
         }
 
+        // CLAIM HOST only works when the current host has left the space, or for the space owner, so a
+        // passer-by can't take over a game in progress.
+        mayClaimHost(button) {
+            const host = this.gameState && this.gameState.currentHostUid;
+            const me = scene.localUser && String(scene.localUser.uid);
+            const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
+            if (!host || !(scene.users || {})[host] || (owner && owner === me)) return true;
+            if (button) {
+                const old = button.text;
+                button.text = "HOST IS HERE";
+                setTimeout(() => { button.text = old; }, 2000);
+            }
+            return false;
+        }
+
         isHost() {
             if (!scene || !scene.localUser) return false;
             return hostFor(this) === scene.localUser.uid;
@@ -1860,7 +1875,7 @@
             this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now() }), '20px'); // unique data: repeated clicks aren't taken for one already done
             this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai", { at: Date.now() }), '20px');
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.confirm("Leave game?", () => this.sendAction("leave-game"), null, this._localHandSlice), '20px');
-            this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#9C27B0", () => this.sendAction("claim-host"), '20px');
+            this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#9C27B0", () => { if (!this.isHost() && this.mayClaimHost(this.ui.claimHostBtn)) this.sendAction("claim-host"); }, '20px');
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
                 this.isMuted = !this.isMuted;
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
