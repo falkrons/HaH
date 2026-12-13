@@ -972,6 +972,9 @@
 
             const loop = (now) => {
                 if (!this.ui.deckObj) return; // stop if object destroyed
+                // Each transform write is a call into Banter, so update about 20 times a second
+                // rather than every frame; the spin is slow enough that this still looks smooth.
+                if (now - lastTime < 50) { requestAnimationFrame(loop); return; }
 
                 const dt = Math.min((now - lastTime) / 1000, 0.1); // delta seconds, capped
                 lastTime = now;
