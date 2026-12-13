@@ -763,12 +763,37 @@
         // has left; or, once HOST_CLAIM_COOLDOWN_MS has passed since the last host change, when they're
         // playing and the host isn't. (A host who sits out while others play also hands over on their
         // own after HOST_AWAY_MS; see hostFor.)
+        // The host button: CLAIM HOST for others; for the host, GIVE UP HOST opens the host role so
+        // anyone can take it at once (no cooldown), and KEEP HOST closes it again. The host keeps
+        // running the game until someone takes over, so nothing stalls.
+        onHostButton(button) {
+            const state = this.gameState || {};
+            if (this.isHost()) {
+                this.setHostOpen(!state.hostOpen);
+            } else if (state.hostOpen || this.mayClaimHost(button)) {
+                this.takeHost();
+            }
+            this.updateHostButton(button);
+        }
+        updateHostButton(button) {
+            if (!button || Date.now() < (this._hostBtnMsgUntil || 0)) return;
+            const open = !!(this.gameState && this.gameState.hostOpen);
+            const text = this.isHost() ? (open ? "KEEP HOST" : "GIVE UP HOST") : (open ? "TAKE HOST" : "CLAIM HOST");
+            if (button.text !== text) button.text = text;
+        }
+        takeHost() {
+            this.sendAction("claim-host");
+        }
+        setHostOpen(open) {
+            this.sendAction("set-host-open", { open });
+        }
+
         mayClaimHost(button) {
             const users = scene.users || {};
             const state = this.gameState || {};
             const host = state.currentHostUid;
             const me = scene.localUser && String(scene.localUser.uid);
-            if (isStaff(me) || !host || !users[host]) return true;
+            if (isStaff(me) || !host || !users[host] || state.hostOpen) return true;
             const players = state.players || {};
             let reason = null;
             if (this._hostWatch && this._hostWatch.uid === host && Date.now() - this._hostWatch.since < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
@@ -776,9 +801,9 @@
             else if (!players[me]) reason = "JOIN FIRST";
             if (!reason) return true;
             if (button) {
-                const old = button.text;
                 button.text = reason;
-                setTimeout(() => { button.text = old; }, 2000);
+                this._hostBtnMsgUntil = Date.now() + 2000;
+                setTimeout(() => this.updateHostButton(button), 2100);
             }
             return false;
         }
@@ -988,6 +1013,7 @@
             if (this.gameState.currentHostUid !== scene.localUser.uid) {
                 this.log(`Taking over as host from ${this.gameState.currentHostUid || 'nobody'}.`);
                 patch.currentHostUid = scene.localUser.uid;
+                patch.hostOpen = false;
                 changed = true;
             }
 
@@ -1193,6 +1219,12 @@
             switch (action) {
                 case "claim-host":
                     state.currentHostUid = userId;
+                    state.hostOpen = false;
+                    break;
+
+                case "set-host-open":
+                    // Only the host can open (give up) or close the host role.
+                    if (userId === state.currentHostUid) state.hostOpen = !!(data && data.open);
                     break;
 
                 case "update-decks":
@@ -1902,7 +1934,7 @@
             this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now() }), '20px'); // unique data: repeated clicks aren't taken for one already done
             this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai", { at: Date.now() }), '20px');
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.confirm("Leave game?", () => this.sendAction("leave-game"), null, this._localHandSlice), '20px');
-            this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#9C27B0", () => { if (!this.isHost() && this.mayClaimHost(this.ui.claimHostBtn)) this.sendAction("claim-host"); }, '20px');
+            this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#9C27B0", () => this.onHostButton(this.ui.claimHostBtn), '20px');
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
                 this.isMuted = !this.isMuted;
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
@@ -2437,6 +2469,7 @@
         }
 
         updateUI() {
+            this.updateHostButton(this.ui.claimHostBtn);
             if (this.culled) return;
             if (!this.gameState || !this.gameState.players || !scene.localUser) return;
             const players = this.gameState.players;
